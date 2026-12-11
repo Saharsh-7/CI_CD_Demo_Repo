@@ -78,9 +78,9 @@ jobs:
         env:
           BRANCH_NAME: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
 
-          SF_AUTH_DEV: ${{ secrets.SALESFORCE_DEV_ORG }}
-          SF_AUTH_PARTIALCOPY: ${{ secrets.SALESFORCE_PARTIALCOPY_ORG }}
-          SF_AUTH_PROD: ${{ secrets.SALESFORCE_PROD_ORG }}
+          SF_AUTH_DEV: ${{ secrets.DEV_ORG }}
+          SF_AUTH_PARTIALCOPY: ${{ secrets.PARTIALCOPYORG }}
+          SF_AUTH_PROD: ${{ secrets.PRODUCTION_ORG }}
 
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
