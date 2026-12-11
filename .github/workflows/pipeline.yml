@@ -1,0 +1,307 @@
+# ================================================================
+# Salesforce Delta Deployment Pipeline
+#
+# FLOW:
+# 1. PR created/updated -> Validate Salesforce changes (dry run)
+# 2. Validation passes  -> Reviewer approves PR manually
+# 3. PR merged          -> Deploy changes automatically
+#
+# BRANCH -> SALESFORCE ORG:
+# dev         -> DEV Sandbox           (NoTestRun)
+# partialCopy -> Partial Copy Sandbox  (RunLocalTests)
+# master      -> PRODUCTION            (RunAllTestsInOrg)
+#
+# GITHUB SECRETS (SFDX auth URLs):
+# SALESFORCE_DEV_ORG
+# SALESFORCE_PARTIALCOPY_ORG
+# SALESFORCE_PROD_ORG
+# ================================================================
+
+name: Salesforce Delta Pipeline
+
+on:
+  push:
+    branches:
+      - dev
+      - partialCopy
+      - master
+
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+    branches:
+      - dev
+      - partialCopy
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  group: salesforce-${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Salesforce CI/CD
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # STEP 1: Checkout Full Git History
+
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      # STEP 2: Install Salesforce CLI
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install --global @salesforce/cli
+          sf --version
+
+      # STEP 3: Install Git Delta Plugin
+
+      - name: Install sfdx-git-delta
+        run: |
+          echo y | sf plugins install sfdx-git-delta
+          sf plugins
+
+      # STEP 4: Configure Deployment Environment
+
+      - name: Configure Deployment Environment
+        env:
+          BRANCH_NAME: ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }}
+
+          SF_AUTH_DEV: ${{ secrets.SALESFORCE_DEV_ORG }}
+          SF_AUTH_PARTIALCOPY: ${{ secrets.SALESFORCE_PARTIALCOPY_ORG }}
+          SF_AUTH_PROD: ${{ secrets.SALESFORCE_PROD_ORG }}
+
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_HEAD_SHA: ${{ github.sha }}
+
+        run: |
+
+          # Select Salesforce org based on branch
+
+          case "$BRANCH_NAME" in
+
+            dev)
+              AUTH_URL="$SF_AUTH_DEV"
+              TEST_LEVEL="NoTestRun"
+              ENV_NAME="DEV"
+              ;;
+
+            partialCopy)
+              AUTH_URL="$SF_AUTH_PARTIALCOPY"
+              TEST_LEVEL="RunLocalTests"
+              ENV_NAME="PARTIALCOPY"
+              ;;
+
+            master)
+              AUTH_URL="$SF_AUTH_PROD"
+              TEST_LEVEL="RunAllTestsInOrg"
+              ENV_NAME="PROD"
+              ;;
+
+            *)
+              echo "Unsupported branch: $BRANCH_NAME"
+              exit 1
+              ;;
+          esac
+
+          # Check authentication URL
+
+          if [ -z "$AUTH_URL" ]; then
+            echo "ERROR: Salesforce authentication secret is empty."
+            echo "Check GitHub Repository Secrets."
+            exit 1
+          fi
+
+          # Save environment variables for next steps
+          # (mask the auth URL so it never shows in logs)
+
+          echo "::add-mask::$AUTH_URL"
+          printf 'AUTH_URL=%s\n' "$AUTH_URL" >> "$GITHUB_ENV"
+          echo "TEST_LEVEL=$TEST_LEVEL" >> "$GITHUB_ENV"
+          echo "ENV_NAME=$ENV_NAME" >> "$GITHUB_ENV"
+
+          # Get Git comparison commits
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+
+            FROM_SHA="$PR_BASE_SHA"
+            TO_SHA="$PR_HEAD_SHA"
+
+          else
+
+            FROM_SHA="$PUSH_BEFORE_SHA"
+            TO_SHA="$PUSH_HEAD_SHA"
+
+            # Handle initial branch push
+
+            if [[ "$FROM_SHA" =~ ^0+$ ]]; then
+              FROM_SHA=$(git hash-object -t tree /dev/null)
+            fi
+
+          fi
+
+          echo "FROM_SHA=$FROM_SHA" >> "$GITHUB_ENV"
+          echo "TO_SHA=$TO_SHA" >> "$GITHUB_ENV"
+
+          echo "================================"
+          echo "Branch: $BRANCH_NAME"
+          echo "Environment: $ENV_NAME"
+          echo "Test Level: $TEST_LEVEL"
+          echo "================================"
+
+      # STEP 5: Authenticate Salesforce
+
+      - name: Authenticate Salesforce
+        run: |
+
+          if [ -z "$AUTH_URL" ]; then
+            echo "Salesforce authentication URL is missing."
+            exit 1
+          fi
+
+          printf '%s' "$AUTH_URL" | sf org login sfdx-url \
+            --alias target-org \
+            --set-default \
+            --sfdx-url-stdin
+
+          echo "Salesforce authentication successful."
+
+      # STEP 6: Generate Delta Package
+
+      - name: Generate Delta Package
+        run: |
+
+          rm -rf delta
+          mkdir -p delta
+
+          sf sgd source delta \
+            --to "$TO_SHA" \
+            --from "$FROM_SHA" \
+            --output-dir delta \
+            --source-dir force-app \
+            --generate-delta
+
+          echo "========== DELTA PACKAGE =========="
+
+          cat delta/package/package.xml
+
+          echo "========== DESTRUCTIVE CHANGES =========="
+
+          if [ -f delta/destructiveChanges/destructiveChanges.xml ]; then
+            cat delta/destructiveChanges/destructiveChanges.xml
+          fi
+
+      # STEP 7: Validate Pull Request
+
+      - name: Validate Pull Request
+        if: github.event_name == 'pull_request'
+        run: |
+
+          PACKAGE="delta/package/package.xml"
+          DESTRUCTIVE="delta/destructiveChanges/destructiveChanges.xml"
+
+          HAS_PACKAGE=false
+          HAS_DESTRUCTIVE=false
+
+          if grep -q '<types>' "$PACKAGE"; then
+            HAS_PACKAGE=true
+          fi
+
+          if [ -f "$DESTRUCTIVE" ] && grep -q '<types>' "$DESTRUCTIVE"; then
+            HAS_DESTRUCTIVE=true
+          fi
+
+          if [ "$HAS_PACKAGE" = false ] && [ "$HAS_DESTRUCTIVE" = false ]; then
+            echo "No Salesforce metadata changes found."
+            exit 0
+          fi
+
+          VALIDATE_TEST_LEVEL="$TEST_LEVEL"
+
+          # Use local tests for DEV PR validation
+
+          if [ "$VALIDATE_TEST_LEVEL" = "NoTestRun" ]; then
+            VALIDATE_TEST_LEVEL="RunLocalTests"
+          fi
+
+          echo "Validating $ENV_NAME"
+          echo "Test Level: $VALIDATE_TEST_LEVEL"
+
+          DEPLOY_ARGS=(
+            --manifest "$PACKAGE"
+            --target-org target-org
+            --test-level "$VALIDATE_TEST_LEVEL"
+            --dry-run
+            --wait 60
+          )
+
+          if [ "$HAS_DESTRUCTIVE" = true ]; then
+            DEPLOY_ARGS+=(
+              --post-destructive-changes "$DESTRUCTIVE"
+            )
+          fi
+
+          sf project deploy start "${DEPLOY_ARGS[@]}"
+
+          echo "PR validation completed."
+
+      # STEP 8: Deploy After PR Merge
+
+      - name: Deploy Delta to Salesforce
+        if: github.event_name == 'push'
+        run: |
+
+          PACKAGE="delta/package/package.xml"
+          DESTRUCTIVE="delta/destructiveChanges/destructiveChanges.xml"
+
+          HAS_PACKAGE=false
+          HAS_DESTRUCTIVE=false
+
+          if grep -q '<types>' "$PACKAGE"; then
+            HAS_PACKAGE=true
+          fi
+
+          if [ -f "$DESTRUCTIVE" ] && grep -q '<types>' "$DESTRUCTIVE"; then
+            HAS_DESTRUCTIVE=true
+          fi
+
+          if [ "$HAS_PACKAGE" = false ] && [ "$HAS_DESTRUCTIVE" = false ]; then
+            echo "No Salesforce metadata changes found."
+            exit 0
+          fi
+
+          echo "================================"
+          echo "Deploying to $ENV_NAME"
+          echo "Test Level: $TEST_LEVEL"
+          echo "================================"
+
+          DEPLOY_ARGS=(
+            --manifest "$PACKAGE"
+            --target-org target-org
+            --test-level "$TEST_LEVEL"
+            --wait 60
+          )
+
+          if [ "$HAS_DESTRUCTIVE" = true ]; then
+            DEPLOY_ARGS+=(
+              --post-destructive-changes "$DESTRUCTIVE"
+            )
+          fi
+
+          sf project deploy start "${DEPLOY_ARGS[@]}"
+
+          echo "Salesforce deployment completed successfully."
